@@ -31,6 +31,13 @@ class AbstractKeyboardBackend(AbstractContextManager, metaclass=abc.ABCMeta):
     def press_return(self, delay: float) -> None:
         """Send a newline/enter key event."""
 
+    def release_all(self) -> None:
+        """Release any held keys or modifiers if supported by the backend."""
+
+    def was_recently_emitted(self, key_name: str, window_seconds: float = 0.15) -> bool:
+        """Return True if this backend just emitted `key_name` (for hotkey self-trigger guards)."""
+        return False
+
     def flush(self) -> None:
         """Ensure all buffered events are dispatched."""
 

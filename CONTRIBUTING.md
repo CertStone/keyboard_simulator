@@ -17,8 +17,8 @@
     # 激活虚拟环境
     .\.venv\Scripts\Activate.ps1
 
-    # 以可编辑模式安装所有依赖项（开发、Pro版、构建）
-    pip install -e .[dev,pro,build]
+    # 以可编辑模式安装所有依赖项（开发、虚拟 HID、构建）
+    pip install -e ".[dev,virtual-hid,build]"
     ```
 
 4.  **进行修改**：实现您的新功能或修复错误。

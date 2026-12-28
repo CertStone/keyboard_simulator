@@ -1,127 +1,388 @@
-"""Win32 SendInput backend implementation."""
+"""Win32 SendInput backend implementation with hardware scancode & Unicode support.
+
+Safe to import on non-Windows platforms; Windows API checks occur only at
+runtime when the backend is instantiated or probed.
+"""
 
 from __future__ import annotations
 
 import ctypes
+import sys
+import time
+from dataclasses import dataclass
+from typing import Any, Dict, Literal, Optional, Sequence, Tuple
+
 from .base import AbstractKeyboardBackend, BackendError
 
-# 定义 Win32 API 常量
+# Win32 SendInput constants
 INPUT_KEYBOARD = 1
-KEYEVENTF_UNICODE = 0x0004
+KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
 KEYEVENTF_SCANCODE = 0x0008
-VK_RETURN = 0x0D
 
-# 定义 ctypes 结构，确保与 Windows API 兼容
-# 参考: https://learn.microsoft.com/en-us/windows/win32/api/winuser/
-# ULONG_PTR 在 64 位上是 64 位，在 32 位上是 32 位。ctypes.c_void_p 是一个很好的映射。
+# PS/2 Set 1 make scancodes (US layout)
+SCANCODE_LEFT_SHIFT = 0x2A
+SCANCODE_BACKSPACE = 0x0E
+SCANCODE_TAB = 0x0F
+SCANCODE_ENTER = 0x1C
+SCANCODE_SPACE = 0x39
+
+InputMethod = Literal["auto", "scancode", "unicode"]
+
+
+@dataclass(slots=True, frozen=True)
+class ScancodeKeyStroke:
+    """PS/2 Set 1 hardware scancode representation for a US-layout ASCII character."""
+
+    scancode: int
+    shift: bool = False
+    extended: bool = False
+
+
+def _build_us_scancode_map() -> Dict[str, ScancodeKeyStroke]:
+    table: Dict[str, ScancodeKeyStroke] = {
+        "\b": ScancodeKeyStroke(SCANCODE_BACKSPACE),
+        "\t": ScancodeKeyStroke(SCANCODE_TAB),
+        "\n": ScancodeKeyStroke(SCANCODE_ENTER),
+        " ": ScancodeKeyStroke(SCANCODE_SPACE),
+    }
+
+    # Number row
+    number_row: Sequence[Tuple[str, str, int]] = (
+        ("`", "~", 0x29),
+        ("1", "!", 0x02),
+        ("2", "@", 0x03),
+        ("3", "#", 0x04),
+        ("4", "$", 0x05),
+        ("5", "%", 0x06),
+        ("6", "^", 0x07),
+        ("7", "&", 0x08),
+        ("8", "*", 0x09),
+        ("9", "(", 0x0A),
+        ("0", ")", 0x0B),
+        ("-", "_", 0x0C),
+        ("=", "+", 0x0D),
+    )
+    # QWERTY top letter row
+    top_row: Sequence[Tuple[str, str, int]] = (
+        ("q", "Q", 0x10),
+        ("w", "W", 0x11),
+        ("e", "E", 0x12),
+        ("r", "R", 0x13),
+        ("t", "T", 0x14),
+        ("y", "Y", 0x15),
+        ("u", "U", 0x16),
+        ("i", "I", 0x17),
+        ("o", "O", 0x18),
+        ("p", "P", 0x19),
+        ("[", "{", 0x1A),
+        ("]", "}", 0x1B),
+        ("\\", "|", 0x2B),
+    )
+    # Home row
+    home_row: Sequence[Tuple[str, str, int]] = (
+        ("a", "A", 0x1E),
+        ("s", "S", 0x1F),
+        ("d", "D", 0x20),
+        ("f", "F", 0x21),
+        ("g", "G", 0x22),
+        ("h", "H", 0x23),
+        ("j", "J", 0x24),
+        ("k", "K", 0x25),
+        ("l", "L", 0x26),
+        (";", ":", 0x27),
+        ("'", '"', 0x28),
+    )
+    # Bottom row
+    bottom_row: Sequence[Tuple[str, str, int]] = (
+        ("z", "Z", 0x2C),
+        ("x", "X", 0x2D),
+        ("c", "C", 0x2E),
+        ("v", "V", 0x2F),
+        ("b", "B", 0x30),
+        ("n", "N", 0x31),
+        ("m", "M", 0x32),
+        (",", "<", 0x33),
+        (".", ">", 0x34),
+        ("/", "?", 0x35),
+    )
+
+    for row in (number_row, top_row, home_row, bottom_row):
+        for unshifted, shifted, scancode in row:
+            table[unshifted] = ScancodeKeyStroke(scancode=scancode, shift=False)
+            table[shifted] = ScancodeKeyStroke(scancode=scancode, shift=True)
+
+    return table
+
+
+US_ASCII_SCANCODE_MAP: Dict[str, ScancodeKeyStroke] = _build_us_scancode_map()
+
+
+# ctypes structures matching Win32 INPUT / KEYBDINPUT layout (32-bit & 64-bit safe)
 class KEYBDINPUT(ctypes.Structure):
-    _fields_ = [("wVk",         ctypes.c_ushort),
-                ("wScan",       ctypes.c_ushort),
-                ("dwFlags",     ctypes.c_ulong),
-                ("time",        ctypes.c_ulong),
-                ("dwExtraInfo", ctypes.c_void_p)]
+    _fields_ = [
+        ("wVk", ctypes.c_ushort),
+        ("wScan", ctypes.c_ushort),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ctypes.c_void_p),
+    ]
+
 
 class MOUSEINPUT(ctypes.Structure):
-    _fields_ = [("dx",          ctypes.c_long),
-                ("dy",          ctypes.c_long),
-                ("mouseData",   ctypes.c_ulong),
-                ("dwFlags",     ctypes.c_ulong),
-                ("time",        ctypes.c_ulong),
-                ("dwExtraInfo", ctypes.c_void_p)]
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_ulong),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ctypes.c_void_p),
+    ]
+
 
 class HARDWAREINPUT(ctypes.Structure):
-    _fields_ = [("uMsg",        ctypes.c_ulong),
-                ("wParamL",     ctypes.c_ushort),
-                ("wParamH",     ctypes.c_ushort)]
+    _fields_ = [
+        ("uMsg", ctypes.c_ulong),
+        ("wParamL", ctypes.c_ushort),
+        ("wParamH", ctypes.c_ushort),
+    ]
+
 
 class _INPUT_UNION(ctypes.Union):
-    _fields_ = [("ki", KEYBDINPUT),
-                ("mi", MOUSEINPUT),
-                ("hi", HARDWAREINPUT)]
+    _fields_ = [
+        ("ki", KEYBDINPUT),
+        ("mi", MOUSEINPUT),
+        ("hi", HARDWAREINPUT),
+    ]
+
 
 class INPUT(ctypes.Structure):
-    _fields_ = [("type", ctypes.c_ulong),
-                ("union", _INPUT_UNION)]
+    _fields_ = [
+        ("type", ctypes.c_ulong),
+        ("union", _INPUT_UNION),
+    ]
 
 
 class SendInputBackend(AbstractKeyboardBackend):
-    """使用 SendInput API 的后端。"""
+    """Win32 SendInput keyboard backend.
 
-    def __init__(self):
+    Modes:
+    - `auto` / `scancode`: ASCII characters use `KEYEVENTF_SCANCODE` for better
+      VM/remote-desktop compatibility, while non-ASCII characters automatically
+      fall back to `KEYEVENTF_UNICODE`.
+    - `unicode`: sends characters via `KEYEVENTF_UNICODE` (Enter still uses scancode).
+
+    Note: All events generated by Win32 `SendInput` carry the `LLKHF_INJECTED`
+    flag, which some protected software may ignore. Use `virtual-hid` when
+    hardware-originated events without `LLKHF_INJECTED` are required.
+    """
+
+    def __init__(
+        self,
+        input_method: InputMethod = "auto",
+        *,
+        user32: Optional[Any] = None,
+    ) -> None:
         super().__init__()
+        if input_method not in ("auto", "scancode", "unicode"):
+            raise BackendError(f"不支持的 SendInput 输入模式: {input_method!r}")
+        self.input_method: InputMethod = input_method
+        self._user32: Optional[Any] = user32
+        self._shift_held = False
+
+    @classmethod
+    def check_availability(cls) -> Tuple[bool, str]:
+        if sys.platform != "win32":
+            return False, "SendInput 后端仅支持 Windows 平台。"
+        win_dll = getattr(ctypes, "WinDLL", None)
+        if win_dll is None:
+            return False, "当前 Python 运行时缺少 ctypes.WinDLL。"
         try:
-            # 使用 use_last_error=True 以便在调用失败时获取错误码
-            self.user32 = ctypes.WinDLL('user32', use_last_error=True)
-        except OSError as e:
-            raise BackendError(f"加载 user32.dll 失败: {e}") from e
+            win_dll("user32", use_last_error=True)
+        except OSError as exc:
+            return False, f"无法加载 user32.dll: {exc}"
+        return True, "Win32 SendInput 可用（零驱动，ASCII 使用硬件扫描码，非 ASCII 自动 Unicode）"
 
-        # 显式定义 SendInput 函数的参数类型和返回类型，以提高健壮性
-        self.user32.SendInput.restype = ctypes.c_uint
-        self.user32.SendInput.argtypes = [ctypes.c_uint,      # cInputs
-                                          ctypes.POINTER(INPUT), # pInputs
-                                          ctypes.c_int]       # cbSize
+    def _ensure_user32(self) -> Any:
+        if self._user32 is not None:
+            return self._user32
+        if sys.platform != "win32":
+            raise BackendError("SendInput 后端仅支持 Windows 平台")
+        win_dll = getattr(ctypes, "WinDLL", None)
+        if win_dll is None:
+            raise BackendError("当前环境不支持 ctypes.WinDLL")
+        try:
+            user32 = win_dll("user32", use_last_error=True)
+        except OSError as exc:
+            raise BackendError(f"加载 user32.dll 失败: {exc}") from exc
 
-    def _send_input(self, inputs_data):
-        """
-        构建并发送 INPUT 结构数组。
-        """
+        user32.SendInput.restype = ctypes.c_uint
+        user32.SendInput.argtypes = [
+            ctypes.c_uint,
+            ctypes.POINTER(INPUT),
+            ctypes.c_int,
+        ]
+        self._user32 = user32
+        return user32
+
+    def start(self) -> None:
+        self._ensure_user32()
+        self._shift_held = False
+
+    def stop(self) -> None:
+        self.release_all()
+
+    def release_all(self) -> None:
+        if self._shift_held and self._user32 is not None:
+            try:
+                self._send_scancode_event(SCANCODE_LEFT_SHIFT, keyup=True)
+            except Exception:
+                pass
+        self._shift_held = False
+
+    def _send_input(self, inputs_data: Sequence[Dict[str, int]]) -> None:
         if not inputs_data:
             return
-
+        user32 = self._ensure_user32()
         n_inputs = len(inputs_data)
-        
-        # 创建一个正确类型的 ctypes 数组
         input_array = (INPUT * n_inputs)()
 
-        # 填充数组
-        for i, data in enumerate(inputs_data):
-            input_array[i].type = data['type']
-            if data['type'] == INPUT_KEYBOARD:
-                input_array[i].union.ki.wVk = data.get('wVk', 0)
-                input_array[i].union.ki.wScan = data.get('wScan', 0)
-                input_array[i].union.ki.dwFlags = data.get('dwFlags', 0)
-                input_array[i].union.ki.time = 0  # 系统将提供时间戳
-                input_array[i].union.ki.dwExtraInfo = 0 # 通常设置为0
-        
-        # 调用 SendInput
-        sent = self.user32.SendInput(n_inputs, input_array, ctypes.sizeof(INPUT))
+        for idx, data in enumerate(inputs_data):
+            input_array[idx].type = data["type"]
+            if data["type"] == INPUT_KEYBOARD:
+                input_array[idx].union.ki.wVk = data.get("wVk", 0)
+                input_array[idx].union.ki.wScan = data.get("wScan", 0)
+                input_array[idx].union.ki.dwFlags = data.get("dwFlags", 0)
+                input_array[idx].union.ki.time = 0
+                input_array[idx].union.ki.dwExtraInfo = 0
 
-        # 验证结果
+        sent = user32.SendInput(n_inputs, input_array, ctypes.sizeof(INPUT))
         if sent != n_inputs:
-            error_code = ctypes.get_last_error()
-            raise BackendError(f"SendInput 调用失败 (发送 {sent}/{n_inputs}, 错误码 {error_code})")
+            get_last_error = getattr(ctypes, "get_last_error", lambda: 0)
+            error_code = get_last_error()
+            hint = ""
+            if error_code == 5:
+                hint = (
+                    "（可能目标窗口以管理员权限运行导致被 Windows UIPI 拦截，"
+                    "请尝试以管理员身份运行本程序，或切换至硬件级虚拟 HID 模式）"
+                )
+            raise BackendError(
+                f"SendInput 调用失败 (发送 {sent}/{n_inputs}, 错误码 {error_code}){hint}"
+            )
 
-    def type_character(self, char: str, delay: float = 0.01):
-        """输入单个字符。"""
-        inputs = []
-        # KEYDOWN
-        inputs.append({
-            'type': INPUT_KEYBOARD,
-            'wScan': ord(char),
-            'dwFlags': KEYEVENTF_UNICODE
-        })
-        # KEYUP
-        inputs.append({
-            'type': INPUT_KEYBOARD,
-            'wScan': ord(char),
-            'dwFlags': KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
-        })
-        self._send_input(inputs)
+    def _send_scancode_event(
+        self,
+        scancode: int,
+        *,
+        keyup: bool = False,
+        extended: bool = False,
+    ) -> None:
+        flags = KEYEVENTF_SCANCODE
+        if extended:
+            flags |= KEYEVENTF_EXTENDEDKEY
+        if keyup:
+            flags |= KEYEVENTF_KEYUP
+        self._send_input(
+            [
+                {
+                    "type": INPUT_KEYBOARD,
+                    "wVk": 0,
+                    "wScan": scancode,
+                    "dwFlags": flags,
+                }
+            ]
+        )
 
-    def press_return(self, delay: float = 0.01):
-        """按下并释放回车键。"""
+    def _type_scancode(self, stroke: ScancodeKeyStroke, delay: float) -> None:
+        hold_delay = max(delay, 0.0)
+        mod_delay = hold_delay / 2.0 if hold_delay > 0 else 0.0
+        try:
+            if stroke.shift:
+                self._send_scancode_event(SCANCODE_LEFT_SHIFT, keyup=False)
+                self._shift_held = True
+                if mod_delay > 0:
+                    time.sleep(mod_delay)
+
+            self._send_scancode_event(stroke.scancode, keyup=False, extended=stroke.extended)
+            if hold_delay > 0:
+                time.sleep(hold_delay)
+            self._send_scancode_event(stroke.scancode, keyup=True, extended=stroke.extended)
+
+            if stroke.shift:
+                if mod_delay > 0:
+                    time.sleep(mod_delay)
+                self._send_scancode_event(SCANCODE_LEFT_SHIFT, keyup=True)
+                self._shift_held = False
+
+            if hold_delay > 0:
+                time.sleep(hold_delay)
+        except Exception:
+            self.release_all()
+            raise
+
+    def _type_unicode(self, char: str, delay: float) -> None:
+        # Encode as UTF-16LE to support both BMP and surrogate-pair characters
+        encoded = char.encode("utf-16-le")
+        code_units = [
+            int.from_bytes(encoded[i : i + 2], byteorder="little")
+            for i in range(0, len(encoded), 2)
+        ]
         inputs = []
-        # KEYDOWN
-        inputs.append({
-            'type': INPUT_KEYBOARD,
-            'wVk': VK_RETURN,
-            'dwFlags': 0
-        })
-        # KEYUP
-        inputs.append({
-            'type': INPUT_KEYBOARD,
-            'wVk': VK_RETURN,
-            'dwFlags': KEYEVENTF_KEYUP
-        })
+        for unit in code_units:
+            inputs.append(
+                {
+                    "type": INPUT_KEYBOARD,
+                    "wVk": 0,
+                    "wScan": unit,
+                    "dwFlags": KEYEVENTF_UNICODE,
+                }
+            )
+            inputs.append(
+                {
+                    "type": INPUT_KEYBOARD,
+                    "wVk": 0,
+                    "wScan": unit,
+                    "dwFlags": KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                }
+            )
         self._send_input(inputs)
+        if delay > 0:
+            time.sleep(delay)
+
+    def type_character(self, char: str, delay: float = 0.01) -> None:
+        """Type a single character using hardware scancode (ASCII) or Unicode."""
+        if not char or char == "\r":
+            return
+        if char == "\n":
+            self.press_return(delay)
+            return
+
+        if self.input_method in ("auto", "scancode"):
+            stroke = US_ASCII_SCANCODE_MAP.get(char)
+            if stroke is not None:
+                self._type_scancode(stroke, delay)
+                return
+
+        self._type_unicode(char, delay)
+
+    def press_return(self, delay: float = 0.01) -> None:
+        """Press and release the Enter key using its hardware scancode."""
+        self._type_scancode(ScancodeKeyStroke(SCANCODE_ENTER), delay)
+
+
+__all__ = [
+    "INPUT",
+    "INPUT_KEYBOARD",
+    "KEYBDINPUT",
+    "KEYEVENTF_EXTENDEDKEY",
+    "KEYEVENTF_KEYUP",
+    "KEYEVENTF_SCANCODE",
+    "KEYEVENTF_UNICODE",
+    "SCANCODE_ENTER",
+    "SCANCODE_LEFT_SHIFT",
+    "US_ASCII_SCANCODE_MAP",
+    "InputMethod",
+    "ScancodeKeyStroke",
+    "SendInputBackend",
+]

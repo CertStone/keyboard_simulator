@@ -6,10 +6,15 @@
 __pycache__/
 *.pyc
 .ruff_cache/
+*.egg-info/
 
 # Build artifacts
 dist
 build/pyinstaller
+build/cache
+bin/
+THIRD_PARTY_LICENSES/
+settings.json
 *.spec
 
 # Logs

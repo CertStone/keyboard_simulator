@@ -1,21 +1,20 @@
 # 键盘模拟器 - 命令行界面 (CLI)
 
-命令行界面 (CLI) 为开发者和高级用户提供了一个强大、灵活的方式来使用键盘模拟器，无需图形界面。它非常适合集成到自动化脚本或在终端环境中直接使用。
+命令行界面 (CLI) 为开发者和自动化脚本提供无界面的键盘模拟能力，支持后端自动探测、倒计时实时提示与优雅回退。
 
 ## 1. 功能概览
 
-- **多种输入模式**：直接通过参数输入文本 (`--text`) 或指定文件 (`--file`)。
-- **后端选择**：支持在标准 `sendinput` 后端和专业的 `interception` 后端之间切换。
-- **参数配置**：所有 GUI 中的选项，如按键延迟、启动倒计时等，都可以通过命令行参数进行配置。
-- **日志系统**：可选的日志记录功能，便于调试和追踪。
-- **兼容旧版**：支持通过 `--config` 参数加载旧版的 `config.json` 文件。
+- **多种输入模式**：直接通过 `--text` 输入文本、通过 `--file` 传输文件，或通过 `--config` 加载 JSON 配置文件。
+- **后端注册表与自动回退**：支持 `--backend auto|virtual-hid|usbip-viiper|winuhid|sendinput`，默认 `auto`（优先虚拟 HID，无驱动时自动回退到 `sendinput` 并提示原因）。
+- **内置 VIIPER 托管**：支持 `--download-viiper` 自动下载校验并保存至程序目录 `bin/`，以及 `--start-viiper` 在任务运行期间自动启停本地 VIIPER 服务。
+- **后端诊断**：`--list-backends` 一键检测当前环境下所有后端的可用状态与详细原因。
+- **非 ASCII 回退策略**：`--unicode-fallback sendinput|skip|error` 控制虚拟 HID 遇到非 ASCII 字符时的行为。
+- **日志系统**：默认直接在终端打印倒计时和状态进度；加 `--log` 与 `--log-level` 可同时输出详细文件日志。
 
 ## 2. 安装
 
-如果您已经按照主 `README.md` 中的说明安装了依赖，则可跳过此步。CLI 的核心功能无需额外依赖。
-
 ```powershell
-# 激活虚拟环境
+# 激活虚拟环境（可选）
 .\.venv\Scripts\Activate.ps1
 
 # 以可编辑模式安装
@@ -24,96 +23,134 @@ pip install -e .
 
 ## 3. 使用方法
 
-CLI 的主入口是 `keyboard-simulator` 命令（或 `ksim` 作为别名），这是在 `pyproject.toml` 中定义的。
+### 查看可用后端状态
+
+```powershell
+keyboard-simulator --list-backends
+```
 
 ### 基本用法
 
-**模拟输入一段文本：**
+**模拟输入文本（默认 `--backend auto`）：**
 
-```bash
-# 输入 "Hello, World!" 并换行
-keyboard-simulator --text "Hello, World!\n"
+```powershell
+keyboard-simulator --text "Hello, World!"
 ```
 
-**传输一个文件 (默认目标为 Linux):**
+**传输文件到 Linux 目标机（目标窗口需停留在 Bash / Shell 命令行）：**
 
-```bash
-# 将 a.txt 传输到目标系统中，并命名为 remote_a.txt
+```powershell
 keyboard-simulator --file "C:\path\to\a.txt" --output "remote_a.txt"
 ```
 
-**传输文件到 Windows 虚拟机：**
+**传输文件到 Windows 目标机（目标窗口需停留在 CMD 命令提示符，请勿用 PowerShell）：**
 
-```bash
-# 指定 --target-os 为 windows
-keyboard-simulator --file "C:\path\to\program.exe" --target-os windows --output "program.exe"
+```powershell
+keyboard-simulator --file "C:\path\to\script.bat" --target-os windows --output "script.bat"
 ```
 
-### 高级选项
+### 使用 JSON 配置文件（`--config`）
 
-**指定按键延迟和倒计时：**
+文本模式示例 (`text_task.json`)：
 
-```bash
-# 设置按键延迟为 20 毫秒，启动前倒计时为 3 秒
-keyboard-simulator --text "fast input" --delay 0.02 --countdown 3
+```json
+{
+  "mode": "text",
+  "text_to_type": "echo hello\n",
+  "delay_between_keystrokes": 0.01,
+  "countdown_before_start": 5
+}
 ```
 
-**使用 Interception 后端 (需要预装驱动):**
+文件传输模式示例 (`file_task.json`)，其中 `file_path` 支持相对配置文件所在目录的路径：
 
-```bash
-# 使用 interception 后端可以更好地兼容虚拟机和游戏
-keyboard-simulator --text "Hello, VMware!" --backend interception
+```json
+{
+  "mode": "file",
+  "file_path": "./payload.sh",
+  "target_os": "linux",
+  "output_filename": "payload.sh",
+  "delay_between_keystrokes": 0.01,
+  "countdown_before_start": 5
+}
 ```
 
-**启用日志记录：**
+运行配置文件：
 
-日志对于调试非常有用。
-
-```bash
-# 启用日志，并将级别设置为 DEBUG
-keyboard-simulator --text "debug session" --log --log-level DEBUG
+```powershell
+keyboard-simulator --config .\text_task.json
 ```
-日志文件将保存在 `logs/keyboard_simulator.log`。
+
+### 虚拟 HID 与 VIIPER 快捷命令
+
+**自动下载官方校验版 VIIPER 到 `<程序目录>/bin/viiper.exe`：**
+
+```powershell
+keyboard-simulator --download-viiper
+```
+
+**运行前自动拉起本地 VIIPER，结束后自动关闭（需先安装 `usbip-win2` 驱动）：**
+
+```powershell
+keyboard-simulator --text "Hello, VM!" --backend auto --start-viiper
+```
+
+**显式指定 `usbip-viiper` 与自定义地址：**
+
+```powershell
+keyboard-simulator --text "Hello, VM!" --backend usbip-viiper --viiper-addr 127.0.0.1:3242
+```
+
+**配置虚拟 HID 遇到非 ASCII 字符时的处理策略：**
+
+```powershell
+# 默认 sendinput：非 ASCII 自动回退 SendInput Unicode 并在日志中提示带 LLKHF_INJECTED 标志
+keyboard-simulator --text "Hello 世界" --backend virtual-hid --unicode-fallback sendinput
+
+# skip：跳过非 ASCII 字符
+keyboard-simulator --text "Hello 世界" --backend virtual-hid --unicode-fallback skip
+
+# error：遇到非 ASCII 字符立即报错并清理设备
+keyboard-simulator --text "Hello 世界" --backend virtual-hid --unicode-fallback error
+```
+
+### SendInput 与日志选项
+
+**显式使用零驱动 SendInput 后端：**
+
+```powershell
+# 默认 --input-method auto（ASCII 使用硬件扫描码，非 ASCII 自动 Unicode）
+keyboard-simulator --text "Hello 世界" --backend sendinput
+
+# 强制纯 Unicode 模式（目标机非美式键盘布局时可选）
+keyboard-simulator --text "Hello 世界" --backend sendinput --input-method unicode
+```
+
+**调整按键延迟、倒计时并启用文件日志：**
+
+```powershell
+keyboard-simulator --text "debug session" --delay 0.02 --countdown 3 --log --log-level DEBUG
+```
+
+日志文件保存在 `logs/keyboard_simulator.log`。
 
 ### 所有可用参数
 
-您可以通过 `keyboard-simulator --help` 查看所有可用选项：
+可通过 `keyboard-simulator --help` 查看完整选项：
 
-- `--config FILE`: 加载 JSON 配置文件，用于兼容旧版。
-- `--text TEXT`: 要模拟输入的文本字符串。
-- `--file FILE`: 要传输的本地文件路径。
-- `--target-os {windows,linux}`: 文件传输的目标操作系统 (默认为 `linux`)。
-- `--output FILENAME`: 在目标系统上保存的文件名。
-- `--delay SECONDS`: 按键之间的延迟（秒）。
-- `--countdown SECONDS`: 开始模拟前的倒计时（秒）。
-- `--backend {sendinput,interception}`: 选择键盘模拟后端 (默认为 `sendinput`)。
-- `--log`: 启用文件和控制台日志记录。
-- `--log-level LEVEL`: 设置日志级别 (如 `DEBUG`, `INFO`)。
-
-## 4. 示例场景
-
-### 场景一：自动化部署脚本
-
-假设您需要自动在一个新的 Linux 虚拟机中运行一个设置脚本。
-
-```bash
-# 准备您的 setup.sh 脚本
-# 然后在宿主机上运行：
-keyboard-simulator --file "./setup.sh" --output "setup.sh" --countdown 5
-# (在 5 秒内切换到虚拟机终端)
-# 脚本传输完成后，再发送执行命令
-keyboard-simulator --text "bash setup.sh\n" --countdown 2
-```
-
-### 场景二：在远程桌面中粘贴密码
-
-由于安全策略，某些远程桌面禁止粘贴。您可以使用此工具输入一个长而复杂的密码。
-
-```bash
-# 在本地终端输入以下命令，然后迅速点击远程桌面的密码框
-keyboard-simulator --text "Your-L0ng_and-C0mpl3x-P@ssw0rd!" --delay 0.05
-```
-
----
-
-CLI 提供了与 GUI 版本完全相同的核心功能，但方式更直接、更适合脚本化。请根据您的具体需求选择最适合的工具。
+- `--config FILE`：加载 JSON 配置文件。
+- `--text TEXT`：直接指定要模拟输入的文本。
+- `--file FILE`：要传输的本地文件路径。
+- `--target-os {windows,linux}`：文件传输目标操作系统（默认 `linux`）。
+- `--output FILENAME`：目标系统保存的文件名（默认与本地文件名一致，建议仅含英文、数字、下划线和点）。
+- `--delay SECONDS`：按键间隔（秒，默认 `0.01`；单字符含按下与抬起，实际耗时约 2~3 倍）。
+- `--countdown SECONDS`：启动前倒计时（秒，默认 `5`）。
+- `--backend {auto,virtual-hid,usbip-viiper,winuhid,sendinput}`：选择键盘模拟后端（默认 `auto`）。
+- `--unicode-fallback {sendinput,skip,error}`：虚拟 HID 遇到非 ASCII 字符的策略（默认 `sendinput`）。
+- `--input-method {auto,scancode,unicode}`：SendInput 输入模式（默认 `auto`）。
+- `--viiper-addr HOST:PORT`：自定义 VIIPER TCP API 地址（默认 `127.0.0.1:3242` 或环境变量 `VIIPER_ADDR`）。
+- `--start-viiper`：运行前自动拉起本地 `viiper.exe`（仅监听 `127.0.0.1`），任务结束后自动关闭。
+- `--download-viiper`：下载锁定版本的官方 `viiper.exe` 到程序目录 `bin/` 并校验 SHA-256。
+- `--list-backends`：列出所有后端可用状态与原因后退出。
+- `--log`：启用文件和控制台详细日志。
+- `--log-level {DEBUG,INFO,WARNING,ERROR,CRITICAL}`：日志级别（默认 `INFO`）。

@@ -8,16 +8,23 @@ from pathlib import Path
 from typing import Optional
 
 from . import config as cfg
+from .backends import (
+    AUTO_BACKEND,
+    BackendError,
+    UnicodeFallback,
+    create_backend,
+    list_backend_names,
+    list_backend_statuses,
+)
+from .backends.providers.viiper_manager import (
+    VIIPER_VERSION,
+    ViiperServerManager,
+    download_viiper,
+)
 from .config import ConfigError
-from .backends.sendinput import SendInputBackend
+from .logging_config import disable_logging, setup_logging
 from .simulator import KeyboardSimulator, SimulatorHooks
 from .tasks import build_plan
-from .logging_config import setup_logging, disable_logging
-
-try:  # pragma: no cover - optional dependency
-    from .backends.interception import InterceptionBackend
-except Exception:  # pragma: no cover
-    InterceptionBackend = None  # type: ignore[assignment]
 
 
 def _positive_float(value: str) -> float:
@@ -49,10 +56,7 @@ def _build_config_from_args(args: argparse.Namespace) -> cfg.Config:
         )
 
     if args.file is not None:
-        if not args.output:
-            output = Path(args.file).name
-        else:
-            output = args.output
+        output = Path(args.file).name if not args.output else args.output
         return cfg.FileConfig(
             file_path=Path(args.file),
             target_os=args.target_os,
@@ -64,18 +68,18 @@ def _build_config_from_args(args: argparse.Namespace) -> cfg.Config:
     raise argparse.ArgumentError(None, "必须提供 --config 或 --text / --file")
 
 
-def _create_backend(name: str):
-    if name == "sendinput":
-        return SendInputBackend()
-    if name == "interception":
-        if InterceptionBackend is None:
-            raise SystemExit("未安装 interception-python，无法使用 interception 后端")
-        return InterceptionBackend()
-    raise SystemExit(f"未知的后端: {name}")
+def _print_backends(*, viiper_addr: Optional[str] = None) -> None:
+    statuses = list_backend_statuses(viiper_addr=viiper_addr)
+    print("可用后端列表:")
+    for item in statuses:
+        flag = "可用" if item.available else "不可用"
+        print(f"  - {item.name:14s} [{flag}] {item.display_name}")
+        print(f"      原因: {item.reason}")
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="跨虚拟机键盘模拟输入工具")
+    backend_choices = list_backend_names(include_meta=True)
+    parser = argparse.ArgumentParser(description="跨设备键盘模拟输入工具")
     parser.add_argument("--config", type=str, help="配置文件路径 (JSON)")
     parser.add_argument("--text", type=str, help="直接输入要模拟的文本")
     parser.add_argument("--file", type=str, help="要传输的文件路径")
@@ -91,9 +95,48 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--countdown", type=_positive_int, help="启动前倒计时 (秒)")
     parser.add_argument(
         "--backend",
-        choices=["sendinput", "interception"],
-        default="sendinput",
-        help="选择键盘后端实现",
+        choices=backend_choices,
+        default=AUTO_BACKEND,
+        help=(
+            "选择键盘后端实现 (默认 auto：优先 virtual-hid，不可用时自动回退到 sendinput)"
+        ),
+    )
+    parser.add_argument(
+        "--unicode-fallback",
+        choices=[policy.value for policy in UnicodeFallback],
+        default=UnicodeFallback.SENDINPUT.value,
+        help=(
+            "虚拟 HID 遇到非 ASCII 字符时的处理策略: "
+            "sendinput (默认，回退至 SendInput Unicode 并提示带 injected 标志)、"
+            "skip (跳过)、error (报错)"
+        ),
+    )
+    parser.add_argument(
+        "--input-method",
+        choices=["auto", "scancode", "unicode"],
+        default="auto",
+        help="SendInput 后端输入模式 (默认 auto：ASCII 硬件扫描码 + 非 ASCII 自动 Unicode)",
+    )
+    parser.add_argument(
+        "--viiper-addr",
+        type=str,
+        default=None,
+        help="VIIPER TCP API 地址，格式 host:port (默认 127.0.0.1:3242 或环境变量 VIIPER_ADDR)",
+    )
+    parser.add_argument(
+        "--start-viiper",
+        action="store_true",
+        help="运行前自动启动本地 VIIPER 服务（绑定 127.0.0.1），任务结束后自动停止",
+    )
+    parser.add_argument(
+        "--download-viiper",
+        action="store_true",
+        help=f"下载官方 VIIPER ({VIIPER_VERSION}) 到程序目录并校验 SHA-256",
+    )
+    parser.add_argument(
+        "--list-backends",
+        action="store_true",
+        help="检测并列出所有后端的可用状态及原因后退出",
     )
     parser.add_argument(
         "--log-level",
@@ -114,8 +157,25 @@ def main(argv: Optional[list[str]] = None) -> None:
         setup_logging(log_level=args.log_level)
     else:
         disable_logging()
-    
+
+    if args.download_viiper:
+        try:
+            dest = download_viiper()
+            print(f"已下载并校验 VIIPER ({VIIPER_VERSION}): {dest}")
+        except BackendError as exc:
+            raise SystemExit(f"错误: {exc}") from exc
+        has_task = bool(
+            args.config or args.text is not None or args.file is not None or args.list_backends
+        )
+        if not has_task:
+            return
+
+    if args.list_backends:
+        _print_backends(viiper_addr=args.viiper_addr)
+        return
+
     logger = logging.getLogger(__name__)
+    viiper_manager: Optional[ViiperServerManager] = None
 
     try:
         logger.info("正在从参数构建配置...")
@@ -126,26 +186,66 @@ def main(argv: Optional[list[str]] = None) -> None:
         plan = build_plan(config)
         logger.debug("构建的计划包含 %d 个任务", len(plan.tasks))
 
-        logger.info("正在创建后端: %s", args.backend)
-        backend = _create_backend(args.backend)
+        if args.start_viiper:
+            viiper_manager = ViiperServerManager(addr=args.viiper_addr)
+            status_msg = viiper_manager.start()
+            logger.info("%s", status_msg)
+            print(status_msg)
+
+        logger.info("正在解析后端: %s", args.backend)
+        resolved = create_backend(
+            args.backend,
+            unicode_fallback=args.unicode_fallback,
+            input_method=args.input_method,
+            viiper_addr=args.viiper_addr,
+        )
+        if resolved.fallback_reason:
+            notice = (
+                f"提示: virtual-hid 不可用 ({resolved.fallback_reason})，"
+                f"已自动回退到 {resolved.selected} 后端。"
+            )
+            logger.warning(notice)
+            print(notice)
+        else:
+            logger.info("已选中后端: %s", resolved.selected)
+
+        status_messages = {
+            "running": "开始模拟输入，请勿操作键鼠...",
+            "paused": "已暂停模拟。",
+            "completed": "模拟输入已完成。",
+            "stopped": "模拟输入已停止。",
+        }
+
+        def _on_countdown(seconds_left: int) -> None:
+            logger.info("%d 秒后开始...", seconds_left)
+            print(f"{seconds_left} 秒后开始，请将光标切换到目标窗口...", flush=True)
+
+        def _on_status(status: str) -> None:
+            logger.info("状态更新: %s", status)
+            msg = status_messages.get(status)
+            if msg:
+                print(msg, flush=True)
 
         hooks = SimulatorHooks(
-            on_countdown=lambda s: logger.info("%d 秒后开始...", s),
-            on_status=lambda s: logger.info("状态更新: %s", s),
+            on_countdown=_on_countdown,
+            on_status=_on_status,
         )
 
-        simulator = KeyboardSimulator(backend, hooks)
+        simulator = KeyboardSimulator(resolved.backend, hooks)
 
         logger.info("开始执行模拟...")
         simulator.run_plan(plan)
         logger.info("模拟执行完毕。")
 
-    except (ConfigError, argparse.ArgumentError, ValueError) as e:
-        logger.error("配置或参数错误: %s", e, exc_info=True)
-        raise SystemExit(f"错误: {e}")
-    except Exception as e:
-        logger.critical("发生未预料的严重错误: %s", e, exc_info=True)
-        raise SystemExit(f"严重错误: {e}")
+    except (ConfigError, BackendError, argparse.ArgumentError, ValueError) as exc:
+        logger.error("配置、参数或后端错误: %s", exc, exc_info=True)
+        raise SystemExit(f"错误: {exc}") from exc
+    except Exception as exc:
+        logger.critical("发生未预料的严重错误: %s", exc, exc_info=True)
+        raise SystemExit(f"严重错误: {exc}") from exc
+    finally:
+        if viiper_manager is not None:
+            viiper_manager.stop()
 
 
 if __name__ == "__main__":  # pragma: no cover

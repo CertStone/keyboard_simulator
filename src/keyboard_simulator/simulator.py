@@ -34,19 +34,19 @@ class KeyboardSimulator:
 
     def pause(self) -> None:
         self.pause_event.clear()
-        if self.hooks.on_status:
+        if self.hooks.on_status is not None:
             self.hooks.on_status("paused")
 
     def resume(self) -> None:
         self.pause_event.set()
-        if self.hooks.on_status:
+        if self.hooks.on_status is not None:
             self.hooks.on_status("running")
 
     def _handle_countdown(self, countdown: int) -> bool:
         for seconds_left in range(countdown, 0, -1):
             if self.stop_event.is_set():
                 return False
-            if self.hooks.on_countdown:
+            if self.hooks.on_countdown is not None:
                 self.hooks.on_countdown(seconds_left)
             time.sleep(1)
         return True
@@ -55,8 +55,10 @@ class KeyboardSimulator:
         self.stop_event.clear()
         self.pause_event.set()
         if not self._handle_countdown(plan.countdown_before_start):
+            if self.hooks.on_status is not None:
+                self.hooks.on_status("stopped")
             return
-        if self.hooks.on_status:
+        if self.hooks.on_status is not None:
             self.hooks.on_status("running")
 
         with self.backend:
@@ -65,7 +67,7 @@ class KeyboardSimulator:
                 if self.stop_event.is_set():
                     break
 
-        if self.hooks.on_status:
+        if self.hooks.on_status is not None:
             self.hooks.on_status("stopped" if self.stop_event.is_set() else "completed")
 
     def _execute_task(self, task: TypingTask, delay: float) -> None:
